@@ -102,7 +102,7 @@ def matches(row, query):
     return True
 
 def firestore_ref(table, doc_id):
-    if table not in ("app_users", "app_sessions", "app_state", "app_audit"):
+    if table not in ("app_users", "app_sessions", "app_state", "app_audit", "app_order_requests"):
         raise ValueError("Unknown collection")
     if table == "app_state":
         doc_id = "main"
@@ -255,9 +255,19 @@ def ensure_admin(reset=False):
 NUMERIC = {"b": ("p", "a"), "o": ("pr", "dp", "qty", "w", "l", "use"), "m": ("c", "v", "l", "r", "p"), "s": ("q", "m")}
 ADMIN_ONLY_STATE_KEYS = {"b", "m", "s", "cur"}
 HIDDEN_STATE_KEYS = {"b", "m", "s"}
+ORDER_PRIVATE_FIELDS = {"matId", "use", "unit", "pendingRequestId", "stockTracked", "pendingChange"}
+ORDER_REQUEST_FIELDS = {"c", "ph", "ty", "n", "qty", "w", "l", "pr", "dp", "d", "st"}
+ORDER_TYPES = {"Banner", "Uniform", "ID card", "Plastic print", "Other"}
+ORDER_STAGES = {"Order", "Design", "Approval", "Production", "Quality check", "Ready", "Delivered"}
 
-class AdminOnlyOrderError(Exception):
+class OrderApprovalRequiredError(Exception):
     pass
+
+class OrderRequestError(Exception):
+    def __init__(self, status, code):
+        super().__init__(code)
+        self.status = status
+        self.code = code
 
 def clean(value):
     """Remove characters that could be used to inject HTML into the dashboard."""
@@ -294,47 +304,225 @@ def clean_state(data):
         data["cur"] = str(data["cur"]).replace('"', "")[:6]
     return data
 
+def order_for_role(order, role):
+    visible = dict(order)
+    tracked = bool(visible.get("matId"))
+    pending = bool(visible.get("pendingRequestId"))
+    for key in ORDER_PRIVATE_FIELDS:
+        visible.pop(key, None)
+    if tracked:
+        visible["stockTracked"] = True
+    if pending:
+        visible["pendingChange"] = True
+    return visible
+
 def state_for_role(data, role):
     if role == "admin":
         return data
     visible = {key: value for key, value in data.items() if key not in HIDDEN_STATE_KEYS}
     if "o" in visible:
-        orders = []
-        for order in visible["o"]:
-            item = dict(order)
-            tracked = bool(item.get("matId"))
-            for key in ("matId", "use", "unit"):
-                item.pop(key, None)
-            if tracked:
-                item["stockTracked"] = True
-            orders.append(item)
-        visible["o"] = orders
+        visible["o"] = [order_for_role(order, role) for order in visible["o"]]
     return visible
 
 def state_for_save(data, stored, role):
     data = clean_state(data)
     if role != "admin":
-        stored_orders = {order.get("id"): order for order in stored.get("o", [])
-                         if order.get("id") and order.get("matId")}
-        submitted_orders = data.get("o", [])
-        submitted_ids = {order.get("id") for order in submitted_orders}
-        if any(order_id not in submitted_ids for order_id in stored_orders):
-            raise AdminOnlyOrderError
-        for order in submitted_orders:
-            order.pop("stockTracked", None)
-            for key in ("matId", "use", "unit"):
+        stored_orders, submitted_orders = stored.get("o", []), data.get("o", [])
+        if len(submitted_orders) < len(stored_orders):
+            raise OrderApprovalRequiredError
+        preserved = []
+        for index, previous in enumerate(stored_orders):
+            submitted = dict(submitted_orders[index])
+            expected = order_for_role(previous, role)
+            for item in (submitted, expected):
+                for key in ORDER_PRIVATE_FIELDS:
+                    item.pop(key, None)
+            if previous.get("id") and submitted.get("id") != previous["id"]:
+                raise OrderApprovalRequiredError
+            submitted_id = submitted.pop("id", None)
+            expected.pop("id", None)
+            if submitted != expected:
+                raise OrderApprovalRequiredError
+            saved_order = dict(previous)
+            if not saved_order.get("id") and submitted_id:
+                saved_order["id"] = submitted_id
+            preserved.append(saved_order)
+        order_ids = {order.get("id") for order in preserved if order.get("id")}
+        for submitted in submitted_orders[len(stored_orders):]:
+            order = dict(submitted)
+            for key in ORDER_PRIVATE_FIELDS:
                 order.pop(key, None)
-            private = stored_orders.get(order.get("id"))
-            if private:
-                for key in ("matId", "use", "unit"):
-                    if key in private:
-                        order[key] = private[key]
+            if not order.get("id"):
+                order["id"] = secrets.token_urlsafe(12)
+            if order["id"] in order_ids:
+                raise OrderApprovalRequiredError
+            order_ids.add(order["id"])
+            preserved.append(order)
+        data["o"] = preserved
         for key in ADMIN_ONLY_STATE_KEYS:
             if key in stored:
                 data[key] = stored[key]
             else:
                 data.pop(key, None)
     return data
+
+def public_order(order):
+    return {key: value for key, value in order.items() if key not in ORDER_PRIVATE_FIELDS}
+
+def proposed_order(current, changes):
+    if not isinstance(changes, dict) or not changes or set(changes) - ORDER_REQUEST_FIELDS:
+        raise OrderRequestError(400, "invalid_order_changes")
+    candidate = dict(public_order(current), **changes)
+    candidate = clean_state({"o": [candidate]})["o"][0]
+    if not str(candidate.get("c", "")).strip() or not str(candidate.get("n", "")).strip():
+        raise OrderRequestError(400, "customer_and_details_required")
+    if candidate.get("ty") not in ORDER_TYPES or candidate.get("st") not in ORDER_STAGES:
+        raise OrderRequestError(400, "invalid_order_type_or_stage")
+    if int(candidate.get("qty", 0)) != candidate.get("qty") or candidate.get("qty", 0) < 1:
+        raise OrderRequestError(400, "invalid_order_quantity")
+    if candidate.get("pr", 0) < 0 or candidate.get("dp", 0) < 0:
+        raise OrderRequestError(400, "invalid_order_amount")
+    if candidate["ty"] == "Banner" and (candidate.get("w", 0) <= 0 or candidate.get("l", 0) <= 0):
+        raise OrderRequestError(400, "banner_dimensions_required")
+    if current.get("matId") and candidate["ty"] != current.get("ty"):
+        raise OrderRequestError(400, "tracked_product_type_locked")
+    return public_order(candidate)
+
+def create_order_request(username, payload):
+    if not isinstance(payload, dict):
+        raise OrderRequestError(400, "invalid_request")
+    order_id, action = str(payload.get("orderId", "")), payload.get("action")
+    if not order_id or action not in ("edit", "delete"):
+        raise OrderRequestError(400, "invalid_request")
+    request_ref = firebase_db().collection("app_order_requests").document()
+    state_ref = firestore_ref("app_state", "main")
+    transaction = firebase_db().transaction()
+
+    @firestore.transactional
+    def store_request(tx):
+        snapshot = state_ref.get(transaction=tx)
+        if not snapshot.exists:
+            raise OrderRequestError(404, "state_not_found")
+        state = snapshot.to_dict()
+        data = state.get("data", {})
+        orders = data.get("o", [])
+        index = next((i for i, order in enumerate(orders) if order.get("id") == order_id), None)
+        if index is None:
+            raise OrderRequestError(404, "order_not_found")
+        order = orders[index]
+        if order.get("pendingRequestId"):
+            raise OrderRequestError(409, "order_already_locked")
+        after = proposed_order(order, payload.get("changes")) if action == "edit" else None
+        if action == "edit" and order.get("matId") and order.get("ty") == "Banner":
+            material = next((item for item in data.get("s", []) if item.get("id") == order["matId"]), None)
+            if not material or str(material.get("u", "")).strip().lower() != "sq ft":
+                raise OrderRequestError(409, "banner_stock_unit_invalid")
+        request = {
+            "id": request_ref.id,
+            "order_id": order_id,
+            "requested_by": username,
+            "action": action,
+            "status": "pending",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "before": public_order(order),
+            "after": after,
+        }
+        order["pendingRequestId"] = request_ref.id
+        version = int(state.get("version", 0)) + 1
+        tx.update(state_ref, {"version": version, "data": data})
+        tx.create(request_ref, request)
+        return {"version": version, "orderRequest": request}
+
+    try:
+        return store_request(transaction)
+    except OrderRequestError:
+        raise
+    except (FirebaseError, GoogleAPICallError) as x:
+        raise DBError(f"Could not create order request: {x}") from x
+
+def apply_order_request(data, request, decision):
+    updated = dict(data)
+    updated["o"] = [dict(order) for order in data.get("o", [])]
+    updated["s"] = [dict(item) for item in data.get("s", [])]
+    index = next((i for i, order in enumerate(updated["o"])
+                  if order.get("id") == request.get("order_id")), None)
+    if index is None:
+        if decision == "approve":
+            raise OrderRequestError(409, "order_not_found")
+        return updated, False
+    order = updated["o"][index]
+    if order.get("pendingRequestId") != request.get("id"):
+        if decision == "approve":
+            raise OrderRequestError(409, "order_request_no_longer_current")
+        return updated, False
+    if decision == "reject":
+        order.pop("pendingRequestId", None)
+        return updated, True
+    if request.get("action") == "delete":
+        if order.get("matId"):
+            material = next((item for item in updated["s"] if item.get("id") == order["matId"]), None)
+            if not material:
+                raise OrderRequestError(409, "tracked_material_not_found")
+            used = round(float(order.get("use", 0) or 0) * float(order.get("qty", 1) or 1), 2)
+            material["q"] = round(float(material.get("q", 0) or 0) + used, 2)
+        updated["o"].pop(index)
+        return updated, True
+    if request.get("action") != "edit" or not isinstance(request.get("after"), dict):
+        raise OrderRequestError(400, "invalid_order_request")
+    changed = dict(order)
+    changed.update(request["after"])
+    if order.get("matId"):
+        material = next((item for item in updated["s"] if item.get("id") == order["matId"]), None)
+        if not material:
+            raise OrderRequestError(409, "tracked_material_not_found")
+        old_use = float(order.get("use", 0) or 0)
+        new_use = (float(changed.get("w", 0) or 0) * float(changed.get("l", 0) or 0)
+                   if changed.get("ty") == "Banner" else old_use)
+        if changed.get("ty") == "Banner" and str(material.get("u", "")).strip().lower() != "sq ft":
+            raise OrderRequestError(409, "banner_stock_unit_invalid")
+        old_total = round(old_use * float(order.get("qty", 1) or 1), 2)
+        new_total = round(new_use * float(changed.get("qty", 1) or 1), 2)
+        material["q"] = round(float(material.get("q", 0) or 0) + old_total - new_total, 2)
+        changed["use"] = round(new_use, 2)
+    changed.pop("pendingRequestId", None)
+    updated["o"][index] = changed
+    return updated, True
+
+def resolve_order_request(request_id, admin_name, decision):
+    if decision not in ("approve", "reject"):
+        raise OrderRequestError(400, "invalid_decision")
+    request_ref = firestore_ref("app_order_requests", request_id)
+    state_ref = firestore_ref("app_state", "main")
+    transaction = firebase_db().transaction()
+
+    @firestore.transactional
+    def resolve(tx):
+        request_snapshot = request_ref.get(transaction=tx)
+        state_snapshot = state_ref.get(transaction=tx)
+        if not request_snapshot.exists or not state_snapshot.exists:
+            raise OrderRequestError(404, "order_request_not_found")
+        request = request_snapshot.to_dict()
+        if request.get("status") != "pending":
+            raise OrderRequestError(409, "order_request_already_resolved")
+        state = state_snapshot.to_dict()
+        data, changed = apply_order_request(state.get("data", {}), request, decision)
+        version = int(state.get("version", 0))
+        if changed:
+            version += 1
+            tx.update(state_ref, {"version": version, "data": data})
+        tx.update(request_ref, {
+            "status": "approved" if decision == "approve" else "rejected",
+            "resolved_by": admin_name,
+            "resolved_at": datetime.now(timezone.utc).isoformat(),
+        })
+        return {"version": version, "status": "approved" if decision == "approve" else "rejected"}
+
+    try:
+        return resolve(transaction)
+    except OrderRequestError:
+        raise
+    except (FirebaseError, GoogleAPICallError) as x:
+        raise DBError(f"Could not resolve order request: {x}") from x
 
 # ---------- pages ----------
 e = lambda s: html.escape(str(s), quote=True)
@@ -425,9 +613,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(401, '{"error":"sign in"}', "application/json") if path.startswith("/api/") else self.redirect("/login")
         f = {}
         if method == "POST":
-            f = self.form()
-            if not hmac.compare_digest(f.get("csrf", "").encode(), u["csrf"].encode()):
-                return self.send(403, page("Refused", "<p>Please reload the page and try again.</p>"))
+            if path.startswith("/api/"):
+                if not hmac.compare_digest(self.headers.get("X-CSRF", "").encode(), u["csrf"].encode()):
+                    return self.send(403, '{"error":"csrf"}', "application/json")
+            else:
+                f = self.form()
+                if not hmac.compare_digest(f.get("csrf", "").encode(), u["csrf"].encode()):
+                    return self.send(403, page("Refused", "<p>Please reload the page and try again.</p>"))
         if path == "/logout" and method == "POST":
             db("DELETE", "app_sessions", {"token_hash": "eq." + sha(self.token())})
             return self.redirect("/login", (self.cookie("", 0),))
@@ -442,11 +634,38 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/state" and method == "GET":
             state = db("GET", "app_state", {"id": "eq.1"})[0]
             data = state_for_role(state["data"], u["role"])
+            request_query = {} if u["role"] == "admin" else {"requested_by": "eq." + u["username"]}
+            requests = db("GET", "app_order_requests", request_query)
+            requests.sort(key=lambda item: item.get("created_at", ""), reverse=True)
+            if u["role"] == "admin":
+                requests = [item for item in requests if item.get("status") == "pending"]
             return self.send(200, json.dumps({"version": state["version"], "data": data,
                                                "csrf": u["csrf"], "role": u["role"],
-                                               "username": u["username"]}), "application/json")
+                                               "username": u["username"], "orderRequests": requests[:100]}),
+                             "application/json")
         if path == "/api/state" and method == "PUT":
             return self.save_state(u)
+        if path == "/api/order-requests" and method == "POST":
+            if u["role"] != "staff":
+                return self.send(403, '{"error":"staff_only"}', "application/json")
+            try:
+                payload = json.loads(self.body())
+                result = create_order_request(u["username"], payload)
+            except OrderRequestError as x:
+                return self.send(x.status, json.dumps({"error": x.code}), "application/json")
+            return self.send(201, json.dumps(result), "application/json")
+        if path.startswith("/api/order-requests/") and method == "POST":
+            if u["role"] != "admin":
+                return self.send(403, '{"error":"admin_only"}', "application/json")
+            request_id = path.rsplit("/", 1)[1]
+            try:
+                payload = json.loads(self.body())
+                if not isinstance(payload, dict):
+                    return self.send(400, '{"error":"invalid_request"}', "application/json")
+                result = resolve_order_request(request_id, u["username"], payload.get("decision"))
+            except OrderRequestError as x:
+                return self.send(x.status, json.dumps({"error": x.code}), "application/json")
+            return self.send(200, json.dumps(result), "application/json")
         if path == "/admin" or path.startswith("/admin/"):
             if u["role"] != "admin":
                 return self.send(403, page("Refused", "<p>Administrators only.</p>"))
@@ -523,8 +742,8 @@ class Handler(BaseHTTPRequestHandler):
             stored = db("GET", "app_state", {"id": "eq.1"})[0]["data"]
             try:
                 data = state_for_save(req["data"], stored, u["role"])
-            except AdminOnlyOrderError:
-                return self.send(403, '{"error":"admin_only_stock_orders"}', "application/json")
+            except OrderApprovalRequiredError:
+                return self.send(403, '{"error":"order_approval_required"}', "application/json")
         # Updates only if nobody else saved since this page was loaded.
         done = db("PATCH", "app_state", {"id": "eq.1", "version": f"eq.{version}"},
                   {"version": version + 1, "data": data})

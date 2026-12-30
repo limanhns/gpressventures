@@ -36,8 +36,16 @@ The username stays the same. Do this before anyone else can reach the server.
 | Role | Can do |
 |---|---|
 | admin | everything, including stock, machinery, budget, users, backup and import |
-| staff | view and change shared work tabs; stock, machinery and budget are admin-only |
+| staff | view and change shared work tabs; existing order changes/deletions require admin approval; stock, machinery and budget are admin-only |
 | viewer | view shared work tabs; nothing is saved; stock, machinery and budget are admin-only |
+
+## Order change approvals
+
+Staff can request edits or deletion from the Orders tab. New orders are added immediately,
+but a request locks its existing order until an admin approves or rejects it. A pending
+request does not change order details or stock. Approved edits apply together with any
+needed stock adjustment; approved deletions return reserved stock. Rejected requests
+leave the order and stock unchanged and unlock the order.
 
 ## Order material usage
 
