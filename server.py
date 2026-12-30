@@ -252,7 +252,12 @@ def ensure_admin(reset=False):
         print("Created the default admin. Sign in and change the password now.")
 
 # ---------- data cleaning ----------
-NUMERIC = {"b": ("p", "a"), "o": ("pr", "dp"), "m": ("c", "v", "l", "r", "p")}
+NUMERIC = {"b": ("p", "a"), "o": ("pr", "dp", "qty", "w", "l", "use"), "m": ("c", "v", "l", "r", "p"), "s": ("q", "m")}
+ADMIN_ONLY_STATE_KEYS = {"b", "m", "s", "cur"}
+HIDDEN_STATE_KEYS = {"b", "m", "s"}
+
+class AdminOnlyOrderError(Exception):
+    pass
 
 def clean(value):
     """Remove characters that could be used to inject HTML into the dashboard."""
@@ -289,6 +294,48 @@ def clean_state(data):
         data["cur"] = str(data["cur"]).replace('"', "")[:6]
     return data
 
+def state_for_role(data, role):
+    if role == "admin":
+        return data
+    visible = {key: value for key, value in data.items() if key not in HIDDEN_STATE_KEYS}
+    if "o" in visible:
+        orders = []
+        for order in visible["o"]:
+            item = dict(order)
+            tracked = bool(item.get("matId"))
+            for key in ("matId", "use", "unit"):
+                item.pop(key, None)
+            if tracked:
+                item["stockTracked"] = True
+            orders.append(item)
+        visible["o"] = orders
+    return visible
+
+def state_for_save(data, stored, role):
+    data = clean_state(data)
+    if role != "admin":
+        stored_orders = {order.get("id"): order for order in stored.get("o", [])
+                         if order.get("id") and order.get("matId")}
+        submitted_orders = data.get("o", [])
+        submitted_ids = {order.get("id") for order in submitted_orders}
+        if any(order_id not in submitted_ids for order_id in stored_orders):
+            raise AdminOnlyOrderError
+        for order in submitted_orders:
+            order.pop("stockTracked", None)
+            for key in ("matId", "use", "unit"):
+                order.pop(key, None)
+            private = stored_orders.get(order.get("id"))
+            if private:
+                for key in ("matId", "use", "unit"):
+                    if key in private:
+                        order[key] = private[key]
+        for key in ADMIN_ONLY_STATE_KEYS:
+            if key in stored:
+                data[key] = stored[key]
+            else:
+                data.pop(key, None)
+    return data
+
 # ---------- pages ----------
 e = lambda s: html.escape(str(s), quote=True)
 CSS = """<style>body{font:15px/1.5 system-ui,sans-serif;background:#f4f6f8;color:#17212e;max-width:760px;margin:auto;padding:24px 14px}
@@ -303,7 +350,10 @@ def page(title, body):
             f'<body><h1>{e(title)}</h1>{body}</body></html>')
 
 def dashboard():
-    with open(os.path.join(HERE, "dashboard.html"), encoding="utf-8") as f:
+    path = os.path.join(HERE, "frontend", "dashboard.html")
+    if not os.path.exists(path):
+        path = os.path.join(HERE, "dashboard.html")
+    with open(path, encoding="utf-8") as f:
         return f.read()
 
 # ---------- web server ----------
@@ -391,7 +441,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, dashboard())
         if path == "/api/state" and method == "GET":
             state = db("GET", "app_state", {"id": "eq.1"})[0]
-            return self.send(200, json.dumps({"version": state["version"], "data": state["data"],
+            data = state_for_role(state["data"], u["role"])
+            return self.send(200, json.dumps({"version": state["version"], "data": data,
                                                "csrf": u["csrf"], "role": u["role"],
                                                "username": u["username"]}), "application/json")
         if path == "/api/state" and method == "PUT":
@@ -466,9 +517,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(403, '{"error":"csrf"}', "application/json")
         req = json.loads(self.body())
         version = int(req["version"])
+        if u["role"] == "admin":
+            data = clean_state(req["data"])
+        else:
+            stored = db("GET", "app_state", {"id": "eq.1"})[0]["data"]
+            try:
+                data = state_for_save(req["data"], stored, u["role"])
+            except AdminOnlyOrderError:
+                return self.send(403, '{"error":"admin_only_stock_orders"}', "application/json")
         # Updates only if nobody else saved since this page was loaded.
         done = db("PATCH", "app_state", {"id": "eq.1", "version": f"eq.{version}"},
-                  {"version": version + 1, "data": clean_state(req["data"])})
+                  {"version": version + 1, "data": data})
         if not done:
             return self.send(409, '{"error":"changed"}', "application/json")
         self.send(200, json.dumps({"version": version + 1}), "application/json")

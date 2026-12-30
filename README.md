@@ -35,9 +35,20 @@ The username stays the same. Do this before anyone else can reach the server.
 ## Roles
 | Role | Can do |
 |---|---|
-| admin | everything, plus users, backup and import |
-| staff | view and change all dashboard tabs, including budget and team |
-| viewer | view all tabs; nothing is saved |
+| admin | everything, including stock, machinery, budget, users, backup and import |
+| staff | view and change shared work tabs; stock, machinery and budget are admin-only |
+| viewer | view shared work tabs; nothing is saved; stock, machinery and budget are admin-only |
+
+## Order material usage
+
+Set each stock item's unit before linking it to an order. Enter banner stock in square
+feet: a 6 ft × 200 ft roll is 1,200 sq ft. An admin adding a 6 ft × 20 ft banner order
+will see that it uses 120 sq ft and leaves 1,080 sq ft (for one banner). Banner orders
+deduct stock as soon as they are added. If stock is insufficient, the order is still
+accepted and the stock count shows the shortage as a negative amount. Removing a
+stock-tracked order restores its material. For other products, select a stock item and
+enter the material used per product; quantity is applied automatically. Existing stock
+items have no unit until one is set, and banner quantities must be entered as square feet.
 
 ## Bring over data from an old local dashboard
 On the computer and browser where you use the old dashboard, open it, press F12, choose
