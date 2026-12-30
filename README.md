@@ -1,0 +1,76 @@
+# Printing press dashboard
+
+The Python server handles sign-in and saves shared dashboard data in Cloud Firestore.
+Netlify serves the static dashboard and proxies its authenticated requests to Render.
+
+## Set up Firebase
+1. In Firebase Console, confirm Cloud Firestore is enabled for project
+   `global-press-ventures`.
+2. Open **Firestore Database > Rules** and publish the contents of `firestore.rules`.
+   The server uses the Admin SDK, which bypasses these client rules.
+3. In **Project settings > Service accounts**, create a private key for a service
+   account. Give that account the **Cloud Datastore User** IAM role if needed.
+   Never paste the private key in chat or commit it to source control.
+4. Copy `.env.example` to `.env` and put the downloaded JSON key file beside
+   `server.py` as `service-account.json`. The `.gitignore` excludes that file.
+5. Install Python 3.9+ and the server dependency with `py -3 -m pip install -r requirements.txt`.
+   Start locally with `py -3 server.py` and open http://localhost:8000.
+
+## Move existing data from Supabase
+Run the migration before starting the new Render service, while Firestore is otherwise
+empty. A Supabase secret key was exposed in terminal output during this work: rotate
+that key first, then temporarily set `SUPABASE_URL` and the replacement
+`SUPABASE_SECRET_KEY` in local `.env`, alongside the Firebase service-account file.
+Run `py -3 migrate_supabase_to_firebase.py`. It copies users (including password
+hashes), dashboard state, and audit records. Active sessions are not copied, so everyone
+signs in again. The old Supabase data is not deleted.
+
+After confirming the migration, remove the temporary Supabase credentials from `.env`
+and revoke the replacement migration key too.
+
+## First sign-in
+Username `English@123456`, password `English@123456`. You must choose a new password at once.
+The username stays the same. Do this before anyone else can reach the server.
+
+## Roles
+| Role | Can do |
+|---|---|
+| admin | everything, plus users, backup and import |
+| staff | view and change all dashboard tabs, including budget and team |
+| viewer | view all tabs; nothing is saved |
+
+## Bring over data from an old local dashboard
+On the computer and browser where you use the old dashboard, open it, press F12, choose
+Console, type `copy(localStorage.getItem("office"))` and press Enter. In the new server
+go to **Manage users > Data**, paste, and press **Import**.
+
+## Deploy the server to Render
+1. Push this project to a Git repository. Confirm `.env` and `service-account.json` are
+   not committed.
+2. In Render, choose **New > Blueprint**, connect the repository, and apply `render.yaml`.
+3. When prompted, set `FIREBASE_SERVICE_ACCOUNT_JSON` to the contents of the private
+   service-account JSON file. Keep this value in Render's secret environment settings.
+   `FIREBASE_PROJECT_ID` is already set in the Blueprint.
+4. Deploy and wait for the service to start. Copy its `https://....onrender.com` address.
+
+## Deploy the frontend to Netlify
+1. Replace every `https://REPLACE_WITH_RENDER_SERVICE.onrender.com` in `netlify.toml`
+   with the exact Render URL, then push that change to the repository.
+2. In Netlify, choose **Add new site > Import an existing project** and select the same
+   repository. Netlify reads `netlify.toml`, copies `dashboard.html` to its static
+   publish directory, and proxies API, sign-in, password, and admin routes to Render.
+3. Deploy. Add your custom domain under **Domain management** and follow Netlify's DNS
+   instructions. Use the Netlify domain for normal app access.
+
+The Firebase web-app config (including its API key) is not used by this server-rendered
+frontend. The Render service uses the private service-account key instead. Render's free
+service may sleep when idle, so its first request after inactivity can be slow.
+
+## Locked out
+Run `py -3 server.py reset-admin`. It restores the default login for that account.
+
+## Keep safe
+- Never commit `.env` or a service-account JSON file. The service-account key grants
+  backend access to Firestore.
+- The Firestore rules intentionally deny direct client reads and writes.
+- Download a backup regularly from Manage users.

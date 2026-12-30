@@ -1,0 +1,553 @@
+#!/usr/bin/env python3
+"""Printing press server: sign-in, user management and shared data stored in Firestore.
+  python server.py               start the server
+  python server.py reset-admin   restore the default admin login if you are locked out
+"""
+import base64, hashlib, hmac, html, json, os, secrets, sys, threading, time
+import urllib.parse
+from datetime import datetime, timezone
+import firebase_admin
+from firebase_admin import credentials, firestore
+from firebase_admin.exceptions import FirebaseError
+from google.api_core.exceptions import GoogleAPICallError
+from http import cookies
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+def load_env():
+    path = os.path.join(HERE, ".env")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8-sig") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    os.environ.setdefault(k.strip(), v.strip().strip('"\''))
+
+load_env()
+FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "global-press-ventures")
+FIREBASE_SERVICE_ACCOUNT_JSON = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "")
+FIREBASE_SERVICE_ACCOUNT_FILE = os.environ.get("FIREBASE_SERVICE_ACCOUNT_FILE", "")
+HOST = os.environ.get("HOST", "127.0.0.1")
+PORT = int(os.environ.get("PORT", "8000"))
+SECURE = os.environ.get("SECURE_COOKIE", "0") == "1"
+DEFAULT_LOGIN = "English@123456"   # username and password; must be changed at first sign-in
+SESSION_SECONDS = 8 * 3600
+MAX_BODY = 1_000_000
+FAILS = {}
+FAILS_LOCK = threading.Lock()
+
+# ---------- database (Firestore Admin SDK) ----------
+class DBError(Exception):
+    pass
+
+FIRESTORE = None
+
+def init_firebase():
+    global FIRESTORE
+    try:
+        if FIREBASE_SERVICE_ACCOUNT_JSON:
+            cred = credentials.Certificate(json.loads(FIREBASE_SERVICE_ACCOUNT_JSON))
+        elif FIREBASE_SERVICE_ACCOUNT_FILE or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
+            path = FIREBASE_SERVICE_ACCOUNT_FILE or os.environ["GOOGLE_APPLICATION_CREDENTIALS"]
+            if not os.path.isabs(path):
+                path = os.path.join(HERE, path)
+            cred = credentials.Certificate(path)
+        else:
+            raise DBError("Set FIREBASE_SERVICE_ACCOUNT_JSON or FIREBASE_SERVICE_ACCOUNT_FILE.")
+        try:
+            firebase_admin.get_app()
+        except ValueError:
+            firebase_admin.initialize_app(cred, {"projectId": FIREBASE_PROJECT_ID})
+        FIRESTORE = firestore.client()
+        return FIRESTORE
+    except (OSError, ValueError, FirebaseError, GoogleAPICallError) as x:
+        raise DBError(f"Could not initialize Firebase: {x}") from x
+
+def firebase_db():
+    if FIRESTORE is None:
+        raise DBError("Firebase is not initialized.")
+    return FIRESTORE
+
+def parse_filter(value):
+    op, sep, expected = value.partition(".")
+    if not sep or op not in ("eq", "neq", "gt", "lt", "is"):
+        raise ValueError("Invalid database filter")
+    return op, expected
+
+def matches(row, query):
+    for key, value in (query or {}).items():
+        if key in ("select", "limit", "order"):
+            continue
+        op, expected = parse_filter(value)
+        actual = row.get(key)
+        if isinstance(actual, bool):
+            expected = expected.lower() == "true"
+        elif isinstance(actual, (int, float)):
+            try:
+                expected = type(actual)(expected)
+            except ValueError:
+                return False
+        if op == "eq" and actual != expected:
+            return False
+        if op == "neq" and actual == expected:
+            return False
+        if op == "gt" and not (actual is not None and actual > expected):
+            return False
+        if op == "lt" and not (actual is not None and actual < expected):
+            return False
+        if op == "is" and actual is not expected:
+            return False
+    return True
+
+def firestore_ref(table, doc_id):
+    if table not in ("app_users", "app_sessions", "app_state", "app_audit"):
+        raise ValueError("Unknown collection")
+    if table == "app_state":
+        doc_id = "main"
+    return firebase_db().collection(table).document(str(doc_id))
+
+def firestore_rows(table, query=None):
+    query = query or {}
+    collection = firebase_db().collection(table)
+    docs = None
+    for key in ("id", "token_hash"):
+        raw = query.get(key, "")
+        if raw.startswith("eq."):
+            doc_id = raw[3:]
+            if table == "app_state" or (table == "app_sessions" and key == "token_hash") or (
+                table == "app_users" and key == "id"
+            ):
+                doc = firestore_ref(table, doc_id).get()
+                docs = [doc] if doc.exists else []
+                break
+    if docs is None and table == "app_users" and query.get("username", "").startswith("eq."):
+        docs = collection.where(filter=firestore.FieldFilter("username", "==", query["username"][3:])).stream()
+    if docs is None and table == "app_sessions" and query.get("user_id", "").startswith("eq."):
+        docs = collection.where(filter=firestore.FieldFilter("user_id", "==", query["user_id"][3:])).stream()
+    if docs is None and table == "app_sessions":
+        for key in ("expires",):
+            raw = query.get(key, "")
+            if raw.startswith(("gt.", "lt.")):
+                op, expected = parse_filter(raw)
+                docs = collection.where(filter=firestore.FieldFilter(
+                    key, ">" if op == "gt" else "<", int(expected)
+                )).stream()
+                break
+    if docs is None:
+        order = query.get("order", "")
+        if order:
+            key, _, direction = order.partition(".")
+            ordered = collection.order_by(
+                key, direction=firestore.Query.DESCENDING if direction == "desc" else firestore.Query.ASCENDING
+            )
+            if "limit" in query:
+                ordered = ordered.limit(int(query["limit"]))
+            docs = ordered.stream()
+        else:
+            docs = collection.stream()
+    rows = []
+    for doc in docs:
+        row = doc.to_dict() or {}
+        row.setdefault("id", doc.id)
+        if matches(row, query):
+            rows.append(row)
+    if "order" in query:
+        key, _, direction = query["order"].partition(".")
+        rows.sort(key=lambda row: row.get(key, ""), reverse=direction == "desc")
+    if "limit" in query:
+        rows = rows[:int(query["limit"])]
+    return rows
+
+def db(method, table, query=None, body=None, prefer="return=representation"):
+    try:
+        if method == "GET":
+            return firestore_rows(table, query)
+        if method == "POST":
+            data = dict(body or {})
+            if table == "app_users":
+                data.setdefault("disabled", False)
+                data.setdefault("must_change", True)
+            if table == "app_sessions":
+                ref = firestore_ref(table, data["token_hash"])
+            elif table == "app_state":
+                ref = firestore_ref(table, "main")
+            else:
+                ref = firebase_db().collection(table).document()
+            data["id"] = ref.id if table != "app_state" else 1
+            if table == "app_audit":
+                data["at"] = datetime.now(timezone.utc).isoformat()
+            ref.set(data)
+            return [data] if prefer != "return=minimal" else []
+        rows = firestore_rows(table, query)
+        if method == "PATCH":
+            if table == "app_state" and "version" in (query or {}):
+                ref = firestore_ref(table, "main")
+                transaction = firebase_db().transaction()
+
+                @firestore.transactional
+                def update_state(tx):
+                    snapshot = ref.get(transaction=tx)
+                    if not snapshot.exists or not matches(snapshot.to_dict(), query):
+                        return False
+                    tx.update(ref, body or {})
+                    return True
+
+                return [body or {}] if update_state(transaction) else []
+            updated = []
+            for row in rows:
+                ref = firestore_ref(table, row["id"])
+                ref.update(body or {})
+                updated.append(dict(row, **(body or {})))
+            return updated
+        if method == "DELETE":
+            for row in rows:
+                firestore_ref(table, row["id"]).delete()
+            return rows
+        raise ValueError("Unsupported database operation")
+    except (FirebaseError, GoogleAPICallError) as x:
+        raise DBError(f"Firestore operation failed on {table}: {x}") from x
+
+def audit(who, action):
+    db("POST", "app_audit", body={"who": who, "action": action}, prefer="return=minimal")
+
+def ensure_state():
+    ref = firestore_ref("app_state", "main")
+    transaction = firebase_db().transaction()
+
+    @firestore.transactional
+    def create_state(tx):
+        if not ref.get(transaction=tx).exists:
+            tx.create(ref, {"id": 1, "version": 0, "data": {}})
+
+    create_state(transaction)
+
+# ---------- passwords and sessions ----------
+def hash_password(pw, salt=None, rounds=600_000):
+    salt = salt or secrets.token_bytes(16)
+    h = hashlib.pbkdf2_hmac("sha256", pw.encode(), salt, rounds)
+    return f"{rounds}${base64.b64encode(salt).decode()}${base64.b64encode(h).decode()}"
+
+def check_password(pw, stored):
+    rounds, salt, _ = stored.split("$")
+    return hmac.compare_digest(hash_password(pw, base64.b64decode(salt), int(rounds)), stored)
+
+def sha(s):
+    return hashlib.sha256(s.encode()).hexdigest()
+
+def ensure_admin(reset=False):
+    if reset:
+        row = {"password_hash": hash_password(DEFAULT_LOGIN), "role": "admin",
+               "disabled": False, "must_change": True}
+        found = db("GET", "app_users", {"username": "eq." + DEFAULT_LOGIN})
+        if found:
+            db("PATCH", "app_users", {"id": f"eq.{found[0]['id']}"}, row)
+            db("DELETE", "app_sessions", {"user_id": f"eq.{found[0]['id']}"})
+        else:
+            db("POST", "app_users", body=dict(row, username=DEFAULT_LOGIN))
+    elif not db("GET", "app_users", {"select": "id", "limit": 1}):
+        db("POST", "app_users", body={"username": DEFAULT_LOGIN, "role": "admin",
+                                      "password_hash": hash_password(DEFAULT_LOGIN)})
+        print("Created the default admin. Sign in and change the password now.")
+
+# ---------- data cleaning ----------
+NUMERIC = {"b": ("p", "a"), "o": ("pr", "dp"), "m": ("c", "v", "l", "r", "p")}
+
+def clean(value):
+    """Remove characters that could be used to inject HTML into the dashboard."""
+    if isinstance(value, str):
+        return value.replace("<", "\u2039").replace(">", "\u203a")[:2000]
+    if isinstance(value, list):
+        return [clean(v) for v in value]
+    if isinstance(value, dict):
+        return {clean(k): clean(v) for k, v in value.items()}
+    return value
+
+def number(v):
+    try:
+        n = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not -1e15 < n < 1e15:
+        return 0
+    return int(n) if n.is_integer() else n
+
+def clean_state(data):
+    if not isinstance(data, dict):
+        raise ValueError("data must be an object")
+    data = clean(data)
+    for key in ("t", "b", "p", "o", "s", "m"):
+        if key in data and not (isinstance(data[key], list) and all(isinstance(x, dict) for x in data[key])):
+            raise ValueError(f"'{key}' must be a list of records")
+    for key, fields in NUMERIC.items():
+        for row in data.get(key, []):
+            for f in fields:
+                if f in row:
+                    row[f] = number(row[f])
+    if "cur" in data:
+        data["cur"] = str(data["cur"]).replace('"', "")[:6]
+    return data
+
+# ---------- pages ----------
+e = lambda s: html.escape(str(s), quote=True)
+CSS = """<style>body{font:15px/1.5 system-ui,sans-serif;background:#f4f6f8;color:#17212e;max-width:760px;margin:auto;padding:24px 14px}
+.card{background:#fff;border:1px solid #dfe4ea;border-radius:12px;padding:18px;margin-bottom:14px;overflow-x:auto}
+input,select,button,textarea{font:inherit;padding:8px 10px;border:1px solid #dfe4ea;border-radius:8px;max-width:100%}
+button{background:#0f6e6a;color:#fff;cursor:pointer}form.row{display:flex;gap:6px;flex-wrap:wrap}form.inline{display:inline-flex;gap:4px;margin:2px}
+table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:7px;border-bottom:1px solid #dfe4ea}.err{color:#b42318;font-weight:600}</style>"""
+
+def page(title, body):
+    return (f'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" '
+            f'content="width=device-width,initial-scale=1"><title>{e(title)}</title>{CSS}</head>'
+            f'<body><h1>{e(title)}</h1>{body}</body></html>')
+
+def dashboard():
+    with open(os.path.join(HERE, "dashboard.html"), encoding="utf-8") as f:
+        return f.read()
+
+# ---------- web server ----------
+class Handler(BaseHTTPRequestHandler):
+    server_version = "press-server"
+    sys_version = ""
+
+    def send(self, code, body="", ctype="text/html; charset=utf-8", extra=()):
+        data = body.encode()
+        self.send_response(code)
+        for k, v in (("Content-Type", ctype), ("Content-Length", str(len(data))), ("Cache-Control", "no-store"),
+                     ("X-Frame-Options", "DENY"), ("X-Content-Type-Options", "nosniff"),
+                     ("Referrer-Policy", "same-origin"), *extra):
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def redirect(self, where, extra=()):
+        self.send(303, extra=(("Location", where), *extra))
+
+    def cookie(self, value, age):
+        return ("Set-Cookie", f"session={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}"
+                + ("; Secure" if SECURE else ""))
+
+    def token(self):
+        try:
+            c = cookies.SimpleCookie(self.headers.get("Cookie", ""))
+        except cookies.CookieError:
+            return ""
+        return c["session"].value if "session" in c else ""
+
+    def user(self):
+        t = self.token()
+        if not t:
+            return None
+        s = db("GET", "app_sessions", {"token_hash": "eq." + sha(t), "expires": f"gt.{int(time.time())}"})
+        if not s:
+            return None
+        u = db("GET", "app_users", {"id": f"eq.{s[0]['user_id']}", "disabled": "is.false"})
+        return dict(u[0], csrf=s[0]["csrf"]) if u else None
+
+    def body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if not 0 <= n <= MAX_BODY:
+            raise ValueError("Request too large")
+        return self.rfile.read(n).decode()
+
+    def form(self):
+        return {k: v[0] for k, v in urllib.parse.parse_qs(self.body(), keep_blank_values=True).items()}
+
+    def do_GET(self):    self.route("GET")
+    def do_POST(self):   self.route("POST")
+    def do_PUT(self):    self.route("PUT")
+
+    def route(self, method):
+        try:
+            self.handle_route(method, urllib.parse.urlparse(self.path).path)
+        except DBError as x:
+            print(x, file=sys.stderr)
+            self.send(502, page("Database problem", "<p>Could not reach the database. Check the server window.</p>"))
+        except (ValueError, KeyError, RecursionError) as x:
+            self.send(400, page("Bad request", f"<p>{e(x)}</p><p><a href='/'>Back</a></p>"))
+
+    def handle_route(self, method, path):
+        if path == "/login":
+            return self.login(method)
+        u = self.user()
+        if not u:
+            return self.send(401, '{"error":"sign in"}', "application/json") if path.startswith("/api/") else self.redirect("/login")
+        f = {}
+        if method == "POST":
+            f = self.form()
+            if not hmac.compare_digest(f.get("csrf", "").encode(), u["csrf"].encode()):
+                return self.send(403, page("Refused", "<p>Please reload the page and try again.</p>"))
+        if path == "/logout" and method == "POST":
+            db("DELETE", "app_sessions", {"token_hash": "eq." + sha(self.token())})
+            return self.redirect("/login", (self.cookie("", 0),))
+        if path == "/password":
+            return self.password(u, f)
+        if u["must_change"]:
+            if path.startswith("/api/"):
+                return self.send(403, '{"error":"password_change_required"}', "application/json")
+            return self.redirect("/password")
+        if path == "/" and method == "GET":
+            return self.send(200, dashboard())
+        if path == "/api/state" and method == "GET":
+            state = db("GET", "app_state", {"id": "eq.1"})[0]
+            return self.send(200, json.dumps({"version": state["version"], "data": state["data"],
+                                               "csrf": u["csrf"], "role": u["role"],
+                                               "username": u["username"]}), "application/json")
+        if path == "/api/state" and method == "PUT":
+            return self.save_state(u)
+        if path == "/admin" or path.startswith("/admin/"):
+            if u["role"] != "admin":
+                return self.send(403, page("Refused", "<p>Administrators only.</p>"))
+            if path == "/admin" and method == "GET":
+                return self.admin(u)
+            if path == "/admin/backup" and method == "GET":
+                state = db("GET", "app_state", {"id": "eq.1"})[0]["data"]
+                return self.send(200, json.dumps(state, indent=1), "application/json",
+                                 (("Content-Disposition", 'attachment; filename="press-backup.json"'),))
+            if method == "POST":
+                return self.admin_action(u, path, f)
+        self.send(404, page("Not found", "<p><a href='/'>Back</a></p>"))
+
+    def login(self, method):
+        msg = ""
+        if method == "POST":
+            f = self.form()
+            name, pw = f.get("username", "").strip(), f.get("password", "")[:200]
+            key = (name.lower(), self.client_address[0])
+            with FAILS_LOCK:
+                recent = [t for t in FAILS.get(key, []) if t > time.time() - 900]
+                FAILS[key] = recent + [time.time()]      # counted before checking, cleared on success
+            if len(recent) >= 5:
+                msg = "Too many attempts. Wait 15 minutes."
+            else:
+                found = db("GET", "app_users", {"username": "eq." + name, "disabled": "is.false"})
+                if found and check_password(pw, found[0]["password_hash"]):
+                    FAILS.pop(key, None)
+                    token = secrets.token_urlsafe(32)
+                    db("DELETE", "app_sessions", {"expires": f"lt.{int(time.time())}"})
+                    db("POST", "app_sessions", body={"token_hash": sha(token), "user_id": found[0]["id"],
+                        "csrf": secrets.token_urlsafe(24), "expires": int(time.time()) + SESSION_SECONDS})
+                    audit(name, "signed in")
+                    return self.redirect("/", (self.cookie(token, SESSION_SECONDS),))
+                msg = "Wrong username or password."
+        self.send(200, page("Sign in", f'<div class="card"><p class="err">{msg}</p><form method="post" class="row">'
+            '<input name="username" placeholder="Username" autocomplete="username" required>'
+            '<input name="password" type="password" placeholder="Password" autocomplete="current-password" required>'
+            '<button>Sign in</button></form></div>'))
+
+    def password(self, u, f):
+        msg = "Choose a new password before continuing." if u["must_change"] else ""
+        if f:
+            new = f.get("new", "")
+            if not check_password(f.get("old", "")[:200], u["password_hash"]):
+                msg = "Current password is wrong."
+            elif not 10 <= len(new) <= 200 or new in (DEFAULT_LOGIN, f.get("old"), u["username"]):
+                msg = "Use at least 10 characters, different from the old password, default and username."
+            elif new != f.get("again"):
+                msg = "The new passwords do not match."
+            else:
+                db("PATCH", "app_users", {"id": f"eq.{u['id']}"},
+                   {"password_hash": hash_password(new), "must_change": False})
+                db("DELETE", "app_sessions", {"user_id": f"eq.{u['id']}", "token_hash": "neq." + sha(self.token())})
+                audit(u["username"], "changed own password")
+                return self.redirect("/")
+        self.send(200, page("Change password", f'<div class="card"><p class="err">{msg}</p><form method="post" class="row">'
+            f'<input type="hidden" name="csrf" value="{u["csrf"]}">'
+            '<input name="old" type="password" placeholder="Current password" required>'
+            '<input name="new" type="password" placeholder="New password (10+)" minlength="10" required>'
+            '<input name="again" type="password" placeholder="New password again" required>'
+            '<button>Save</button></form></div>'))
+
+    def save_state(self, u):
+        if u["role"] == "viewer":
+            return self.send(403, '{"error":"view only"}', "application/json")
+        if not hmac.compare_digest(self.headers.get("X-CSRF", "").encode(), u["csrf"].encode()):
+            return self.send(403, '{"error":"csrf"}', "application/json")
+        req = json.loads(self.body())
+        version = int(req["version"])
+        # Updates only if nobody else saved since this page was loaded.
+        done = db("PATCH", "app_state", {"id": "eq.1", "version": f"eq.{version}"},
+                  {"version": version + 1, "data": clean_state(req["data"])})
+        if not done:
+            return self.send(409, '{"error":"changed"}', "application/json")
+        self.send(200, json.dumps({"version": version + 1}), "application/json")
+
+    def admin(self, u, msg=""):
+        csrf = f'<input type="hidden" name="csrf" value="{u["csrf"]}">'
+        roles = lambda sel: "".join(f'<option{" selected" if r == sel else ""}>{r}</option>' for r in ("staff", "viewer", "admin"))
+        rows = ""
+        for x in db("GET", "app_users", {"order": "username"}):
+            hid = csrf + f'<input type="hidden" name="id" value="{x["id"]}">'
+            act = "(you)" if x["id"] == u["id"] else (
+                f'<form class="inline" method="post" action="/admin/role">{hid}<select name="role">{roles(x["role"])}</select><button>Set role</button></form>'
+                f'<form class="inline" method="post" action="/admin/reset">{hid}<input name="password" type="password" placeholder="Temporary password" minlength="10" required><button>Reset</button></form>'
+                f'<form class="inline" method="post" action="/admin/toggle">{hid}<button>{"Enable" if x["disabled"] else "Disable"}</button></form>'
+                f'<form class="inline" method="post" action="/admin/delete" onsubmit="return confirm(\'Delete this user?\')">{hid}<button>Delete</button></form>')
+            rows += f'<tr><td>{e(x["username"])}</td><td>{x["role"]}{" (disabled)" if x["disabled"] else ""}</td><td>{act}</td></tr>'
+        log = "".join(f'<tr><td>{e(a["at"][:19].replace("T", " "))} UTC</td><td>{e(a["who"])}</td><td>{e(a["action"])}</td></tr>'
+                      for a in db("GET", "app_audit", {"order": "at.desc", "limit": 50}))
+        self.send(200, page("Manage users",
+            f'<p><a href="/">Back to dashboard</a></p><p class="err">{e(msg)}</p>'
+            f'<div class="card"><h2>Add user</h2><form class="row" method="post" action="/admin/add">{csrf}'
+            f'<input name="username" placeholder="Username" maxlength="60" required><input name="password" type="password" placeholder="Temporary password (10+)" minlength="10" required>'
+            f'<select name="role">{roles("staff")}</select><button>Add</button></form></div>'
+            f'<div class="card"><h2>Users</h2><table>{rows}</table></div>'
+            f'<div class="card"><h2>Data</h2><p><a href="/admin/backup">Download backup</a></p>'
+            f'<form method="post" action="/admin/import" onsubmit="return confirm(\'Replace ALL dashboard data?\')">{csrf}'
+            f'<p>Restore a backup, or import data from your old dashboard (see README). This replaces everything.</p>'
+            f'<textarea name="data" rows="5" style="width:100%" required></textarea><button>Import</button></form></div>'
+            f'<div class="card"><h2>Recent activity</h2><table>{log}</table></div>'))
+
+    def admin_action(self, u, path, f):
+        if path == "/admin/add":
+            name, pw = f.get("username", "").strip(), f.get("password", "")
+            if not 1 <= len(name) <= 60 or not 10 <= len(pw) <= 200 or f.get("role") not in ("admin", "staff", "viewer"):
+                return self.admin(u, "Enter a username, a role and a password of at least 10 characters.")
+            if db("GET", "app_users", {"username": "eq." + name}):
+                return self.admin(u, "That username already exists.")
+            db("POST", "app_users", body={"username": name, "password_hash": hash_password(pw), "role": f["role"]})
+            audit(u["username"], f"added user {name} ({f['role']})")
+        elif path == "/admin/import":
+            data = clean_state(json.loads(f.get("data", "")))
+            version = db("GET", "app_state", {"id": "eq.1"})[0]["version"]
+            db("PATCH", "app_state", {"id": "eq.1"}, {"version": version + 1, "data": data})
+            audit(u["username"], "imported dashboard data")
+        else:
+            uid = f["id"]
+            found = db("GET", "app_users", {"id": f"eq.{uid}"})
+            if not found or uid == u["id"]:
+                return self.admin(u, "You cannot do that to this account.")
+            x, q = found[0], {"id": f"eq.{uid}"}
+            if path == "/admin/role" and f.get("role") in ("admin", "staff", "viewer"):
+                db("PATCH", "app_users", q, {"role": f["role"]})
+                action = f"set {x['username']} to {f['role']}"
+            elif path == "/admin/reset" and 10 <= len(f.get("password", "")) <= 200:
+                db("PATCH", "app_users", q, {"password_hash": hash_password(f["password"]), "must_change": True})
+                action = f"reset password of {x['username']}"
+            elif path == "/admin/toggle":
+                db("PATCH", "app_users", q, {"disabled": not x["disabled"]})
+                action = f"{'enabled' if x['disabled'] else 'disabled'} {x['username']}"
+            elif path == "/admin/delete":
+                db("DELETE", "app_users", q)
+                action = f"deleted {x['username']}"
+            else:
+                return self.admin(u, "Check the details and try again.")
+            db("DELETE", "app_sessions", {"user_id": f"eq.{uid}"})
+            audit(u["username"], action)
+        self.redirect("/admin")
+
+def main():
+    try:
+        init_firebase()
+        ensure_state()
+        ensure_admin(reset="reset-admin" in sys.argv)
+    except DBError as x:
+        sys.exit(f"{x}\nCheck the Firebase service-account credentials and Firestore database.")
+    if "reset-admin" in sys.argv:
+        return print("Default admin login restored.")
+    print(f"Running at http://{'localhost' if HOST == '127.0.0.1' else HOST}:{PORT}  (Ctrl+C to stop)")
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+
+if __name__ == "__main__":
+    main()

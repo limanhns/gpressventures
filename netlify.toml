@@ -1,0 +1,39 @@
+[build]
+command = "mkdir -p netlify-dist && cp dashboard.html netlify-dist/index.html"
+publish = "netlify-dist"
+
+[[redirects]]
+from = "/api/*"
+to = "https://REPLACE_WITH_RENDER_SERVICE.onrender.com/api/:splat"
+status = 200
+force = true
+
+[[redirects]]
+from = "/login"
+to = "https://REPLACE_WITH_RENDER_SERVICE.onrender.com/login"
+status = 200
+force = true
+
+[[redirects]]
+from = "/logout"
+to = "https://REPLACE_WITH_RENDER_SERVICE.onrender.com/logout"
+status = 200
+force = true
+
+[[redirects]]
+from = "/password"
+to = "https://REPLACE_WITH_RENDER_SERVICE.onrender.com/password"
+status = 200
+force = true
+
+[[redirects]]
+from = "/admin"
+to = "https://REPLACE_WITH_RENDER_SERVICE.onrender.com/admin"
+status = 200
+force = true
+
+[[redirects]]
+from = "/admin/*"
+to = "https://REPLACE_WITH_RENDER_SERVICE.onrender.com/admin/:splat"
+status = 200
+force = true
