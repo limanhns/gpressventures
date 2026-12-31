@@ -563,6 +563,9 @@ def profile_changes(user, payload):
 
 def public_profile_request(request):
     result = dict(request)
+    result["password_change_requested"] = bool(
+        result.get("password_change_requested") or result.get("password_hash")
+    )
     result.pop("password_hash", None)
     return result
 
@@ -578,6 +581,7 @@ def create_profile_request(user, changes):
         "requested_by": user["username"],
         "requested_username": changes.get("username", ""),
         "password_hash": changes.get("password_hash", ""),
+        "password_change_requested": bool(changes.get("password_hash")),
         "status": "pending",
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -628,6 +632,7 @@ def resolve_profile_request(request_id, admin_name, decision):
             "status": status,
             "resolved_by": admin_name,
             "resolved_at": datetime.now(timezone.utc).isoformat(),
+            "password_hash": "",
         })
         return request, status
 
@@ -895,6 +900,34 @@ class Handler(BaseHTTPRequestHandler):
             '<button>Sign in</button></form></div>'))
 
     def password(self, u, f):
+        if u["role"] != "admin":
+            msg = "Password changes require admin approval."
+            if f:
+                if not check_password(f.get("old", "")[:200], u["password_hash"]):
+                    msg = "Current password is wrong."
+                else:
+                    payload = {"newPassword": f.get("new", ""), "confirmPassword": f.get("again", "")}
+                    try:
+                        changes = profile_changes(u, payload)
+                        create_profile_request(u, changes)
+                        msg = "Request sent. An admin must approve it before your password changes."
+                    except ProfileRequestError as x:
+                        messages = {
+                            "profile_request_pending": "You already have a profile request awaiting admin review.",
+                            "invalid_password": "Use a password between 10 and 200 characters.",
+                            "password_mismatch": "The new passwords do not match.",
+                            "password_not_distinct": "Choose a password different from your current password, username and default password.",
+                            "no_changes": "Enter a new password.",
+                        }
+                        msg = messages.get(x.code, "Could not submit the password request.")
+            self.send(200, page("Request a password change",
+                f'<div class="card"><p class="err">{e(msg)}</p><p>An admin must approve password changes for non-admin accounts.</p>'
+                f'<form method="post" class="row"><input type="hidden" name="csrf" value="{e(u["csrf"])}">'
+                '<input name="old" type="password" placeholder="Current password" autocomplete="current-password" required>'
+                '<input name="new" type="password" placeholder="New password (10+)" minlength="10" autocomplete="new-password" required>'
+                '<input name="again" type="password" placeholder="Confirm new password" autocomplete="new-password" required>'
+                '<button>Request change</button></form></div>'))
+            return
         msg = "Choose a new password before continuing." if u["must_change"] else ""
         if f:
             new = f.get("new", "")

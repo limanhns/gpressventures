@@ -39,6 +39,15 @@ The username stays the same. Do this before anyone else can reach the server.
 | staff | view and change shared work tabs; existing order changes/deletions require admin approval; stock, machinery and budget are admin-only |
 | viewer | view shared work tabs; nothing is saved; stock, machinery and budget are admin-only |
 
+## Profile changes
+
+The Profile tab shows each signed-in user's username and role. Admins can update their
+own username or password after confirming their current password. Staff and viewers must
+submit username or password changes for admin approval; password requests store only a
+password hash. Approving a password request signs that user out so they can sign in with
+the new password. Non-admin users completing the required first password change submit
+it for approval from the password page.
+
 ## Order change approvals
 
 Staff can request edits or deletion from the Orders tab. New orders are added immediately,
