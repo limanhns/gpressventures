@@ -526,11 +526,20 @@ def resolve_order_request(request_id, admin_name, decision):
 
 # ---------- pages ----------
 e = lambda s: html.escape(str(s), quote=True)
-CSS = """<style>body{font:15px/1.5 system-ui,sans-serif;background:#f4f6f8;color:#17212e;max-width:760px;margin:auto;padding:24px 14px}
-.card{background:#fff;border:1px solid #dfe4ea;border-radius:12px;padding:18px;margin-bottom:14px;overflow-x:auto}
-input,select,button,textarea{font:inherit;padding:8px 10px;border:1px solid #dfe4ea;border-radius:8px;max-width:100%}
-button{background:#0f6e6a;color:#fff;cursor:pointer}form.row{display:flex;gap:6px;flex-wrap:wrap}form.inline{display:inline-flex;gap:4px;margin:2px}
-table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:7px;border-bottom:1px solid #dfe4ea}.err{color:#b42318;font-weight:600}</style>"""
+CSS = """<style>
+:root{color-scheme:light;--bg:#f2f5f8;--card:#fff;--ink:#17212e;--mut:#64748b;--line:#dce4ec;--acc:#087e78;--bad:#b42318;--shadow:0 12px 32px #17212e10}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#10151c;--card:#19212b;--ink:#e8edf3;--mut:#9aa7b7;--line:#2c3745;--acc:#4cc3bc;--bad:#ff8a7e;--shadow:0 12px 32px #0003}}
+*{box-sizing:border-box}body{font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;background:radial-gradient(ellipse at 50% -20%,#087e7815,transparent 55%),var(--bg);color:var(--ink);max-width:980px;margin:auto;padding:24px 16px 48px}
+h1{font-size:clamp(1.45rem,3vw,1.9rem);letter-spacing:-.03em;margin:0 0 16px}h2{font-size:1.08rem;margin:0 0 12px}a{color:var(--acc);font-weight:650}
+.card{background:var(--card);border:1px solid var(--line);border-radius:15px;padding:18px;margin-bottom:14px;overflow-x:auto;box-shadow:var(--shadow)}
+input,select,button,textarea{font:inherit;padding:9px 11px;border:1px solid var(--line);border-radius:9px;max-width:100%;background:var(--card);color:var(--ink)}
+input:focus-visible,select:focus-visible,button:focus-visible,textarea:focus-visible,a:focus-visible{outline:3px solid #087e784d;outline-offset:2px}
+button{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:650;cursor:pointer}button:hover{filter:brightness(.94)}
+form.row{display:flex;gap:8px;flex-wrap:wrap}form.inline{display:inline-flex;gap:4px;margin:2px}
+table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:9px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--mut);font-size:.82rem}
+.err{color:var(--bad);font-weight:650}
+@media(max-width:600px){body{padding:14px 12px 32px}.card{padding:14px}form.inline{flex-wrap:wrap}}
+</style>"""
 
 def page(title, body):
     return (f'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" '
@@ -552,9 +561,13 @@ class Handler(BaseHTTPRequestHandler):
     def send(self, code, body="", ctype="text/html; charset=utf-8", extra=()):
         data = body.encode()
         self.send_response(code)
-        for k, v in (("Content-Type", ctype), ("Content-Length", str(len(data))), ("Cache-Control", "no-store"),
-                     ("X-Frame-Options", "DENY"), ("X-Content-Type-Options", "nosniff"),
-                     ("Referrer-Policy", "same-origin"), *extra):
+        headers = [("Content-Type", ctype), ("Content-Length", str(len(data))), ("Cache-Control", "no-store"),
+                   ("X-Frame-Options", "DENY"), ("X-Content-Type-Options", "nosniff"),
+                   ("Referrer-Policy", "same-origin"), ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
+                   ("Content-Security-Policy", "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'")]
+        if SECURE:
+            headers.append(("Strict-Transport-Security", "max-age=31536000; includeSubDomains"))
+        for k, v in (*headers, *extra):
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
@@ -597,15 +610,24 @@ class Handler(BaseHTTPRequestHandler):
     def do_PUT(self):    self.route("PUT")
 
     def route(self, method):
+        path = urllib.parse.urlparse(self.path).path
         try:
-            self.handle_route(method, urllib.parse.urlparse(self.path).path)
+            self.handle_route(method, path)
         except DBError as x:
             print(x, file=sys.stderr)
-            self.send(502, page("Database problem", "<p>Could not reach the database. Check the server window.</p>"))
+            if path.startswith("/api/"):
+                self.send(502, '{"error":"database_unavailable"}', "application/json")
+            else:
+                self.send(502, page("Database problem", "<p>Could not reach the database. Check the server window.</p>"))
         except (ValueError, KeyError, RecursionError) as x:
-            self.send(400, page("Bad request", f"<p>{e(x)}</p><p><a href='/'>Back</a></p>"))
+            if path.startswith("/api/"):
+                self.send(400, '{"error":"invalid_request"}', "application/json")
+            else:
+                self.send(400, page("Bad request", f"<p>{e(x)}</p><p><a href='/'>Back</a></p>"))
 
     def handle_route(self, method, path):
+        if path == "/healthz" and method == "GET":
+            return self.send(200, '{"status":"ok"}', "application/json")
         if path == "/login":
             return self.login(method)
         u = self.user()
@@ -677,6 +699,8 @@ class Handler(BaseHTTPRequestHandler):
                                  (("Content-Disposition", 'attachment; filename="press-backup.json"'),))
             if method == "POST":
                 return self.admin_action(u, path, f)
+        if path.startswith("/api/"):
+            return self.send(404, '{"error":"not_found"}', "application/json")
         self.send(404, page("Not found", "<p><a href='/'>Back</a></p>"))
 
     def login(self, method):

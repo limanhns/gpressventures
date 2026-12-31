@@ -47,6 +47,13 @@ request does not change order details or stock. Approved edits apply together wi
 needed stock adjustment; approved deletions return reserved stock. Rejected requests
 leave the order and stock unchanged and unlock the order.
 
+## Budget periods
+
+Enter each category's planned budget and actual spending as monthly amounts. The Budget
+tab can display daily, weekly, monthly, or yearly equivalents. It converts yearly as
+monthly × 12, weekly as yearly ÷ 52, and daily as yearly ÷ 365; actual spending uses
+the same conversions. Only the monthly source amounts are saved.
+
 ## Order material usage
 
 Set each stock item's unit before linking it to an order. Enter banner stock in square
@@ -67,18 +74,21 @@ go to **Manage users > Data**, paste, and press **Import**.
 1. Push this project to a Git repository. Confirm `.env` and `service-account.json` are
    not committed.
 2. In Render, choose **New > Blueprint**, connect the repository, and apply `render.yaml`.
+   Render checks `/healthz` to confirm that the web process is responding.
 3. When prompted, set `FIREBASE_SERVICE_ACCOUNT_JSON` to the contents of the private
    service-account JSON file. Keep this value in Render's secret environment settings.
    `FIREBASE_PROJECT_ID` is already set in the Blueprint.
 4. Deploy and wait for the service to start. Copy its `https://....onrender.com` address.
 
 ## Deploy the frontend to Netlify
-1. Replace every `https://REPLACE_WITH_RENDER_SERVICE.onrender.com` in `netlify.toml`
-   with the exact Render URL, then push that change to the repository.
+1. Make sure the Render URL in `frontend/netlify.toml` and
+   `frontend/netlify-dist/_redirects` matches your backend service.
 2. In Netlify, choose **Add new site > Import an existing project** and select the same
    repository. Netlify reads `netlify.toml`, copies `dashboard.html` to its static
    publish directory, and proxies API, sign-in, password, and admin routes to Render.
-3. Deploy. Add your custom domain under **Domain management** and follow Netlify's DNS
+3. If uploading manually, upload `index.html`, `_redirects`, and `_headers` from
+   `frontend/netlify-dist`.
+4. Deploy. Add your custom domain under **Domain management** and follow Netlify's DNS
    instructions. Use the Netlify domain for normal app access.
 
 The Firebase web-app config (including its API key) is not used by this server-rendered
