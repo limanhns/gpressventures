@@ -102,7 +102,8 @@ def matches(row, query):
     return True
 
 def firestore_ref(table, doc_id):
-    if table not in ("app_users", "app_sessions", "app_state", "app_audit", "app_order_requests"):
+    if table not in ("app_users", "app_sessions", "app_state", "app_audit", "app_order_requests",
+                     "app_profile_requests"):
         raise ValueError("Unknown collection")
     if table == "app_state":
         doc_id = "main"
@@ -268,6 +269,14 @@ class OrderRequestError(Exception):
         super().__init__(code)
         self.status = status
         self.code = code
+
+
+class ProfileRequestError(Exception):
+    def __init__(self, status, code):
+        super().__init__(code)
+        self.status = status
+        self.code = code
+
 
 def clean(value):
     """Remove characters that could be used to inject HTML into the dashboard."""
@@ -524,6 +533,115 @@ def resolve_order_request(request_id, admin_name, decision):
     except (FirebaseError, GoogleAPICallError) as x:
         raise DBError(f"Could not resolve order request: {x}") from x
 
+
+def profile_changes(user, payload):
+    if not isinstance(payload, dict):
+        raise ProfileRequestError(400, "invalid_request")
+    changes = {}
+    requested_username = str(payload.get("username", "")).strip()
+    if requested_username:
+        if not 1 <= len(requested_username) <= 60:
+            raise ProfileRequestError(400, "invalid_username")
+        if requested_username != user["username"]:
+            changes["username"] = requested_username
+
+    new_password = str(payload.get("newPassword", ""))
+    confirm_password = str(payload.get("confirmPassword", ""))
+    if new_password or confirm_password:
+        if not 10 <= len(new_password) <= 200:
+            raise ProfileRequestError(400, "invalid_password")
+        if new_password != confirm_password:
+            raise ProfileRequestError(400, "password_mismatch")
+        if (new_password in (DEFAULT_LOGIN, user["username"], requested_username)
+                or check_password(new_password, user["password_hash"])):
+            raise ProfileRequestError(400, "password_not_distinct")
+        changes["password_hash"] = hash_password(new_password)
+    if not changes:
+        raise ProfileRequestError(400, "no_changes")
+    return changes
+
+
+def public_profile_request(request):
+    result = dict(request)
+    result.pop("password_hash", None)
+    return result
+
+
+def create_profile_request(user, changes):
+    pending = db("GET", "app_profile_requests", {
+        "user_id": "eq." + user["id"], "status": "eq.pending",
+    })
+    if pending:
+        raise ProfileRequestError(409, "profile_request_pending")
+    request = {
+        "user_id": user["id"],
+        "requested_by": user["username"],
+        "requested_username": changes.get("username", ""),
+        "password_hash": changes.get("password_hash", ""),
+        "status": "pending",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    created = db("POST", "app_profile_requests", body=request)[0]
+    audit(user["username"], "requested profile change")
+    return public_profile_request(created)
+
+
+def resolve_profile_request(request_id, admin_name, decision):
+    if decision not in ("approve", "reject"):
+        raise ProfileRequestError(400, "invalid_decision")
+    request_ref = firestore_ref("app_profile_requests", request_id)
+    transaction = firebase_db().transaction()
+
+    @firestore.transactional
+    def resolve(tx):
+        request_snapshot = request_ref.get(transaction=tx)
+        if not request_snapshot.exists:
+            raise ProfileRequestError(404, "profile_request_not_found")
+        request = request_snapshot.to_dict()
+        if request.get("status") != "pending":
+            raise ProfileRequestError(409, "profile_request_already_resolved")
+        status = "rejected"
+        if decision == "approve":
+            user_id = request.get("user_id", "")
+            user_ref = firestore_ref("app_users", user_id)
+            user_snapshot = user_ref.get(transaction=tx)
+            if not user_snapshot.exists:
+                raise ProfileRequestError(404, "profile_user_not_found")
+            changes = {}
+            requested_username = request.get("requested_username", "")
+            if requested_username:
+                query = firebase_db().collection("app_users").where(
+                    filter=firestore.FieldFilter("username", "==", requested_username)
+                )
+                if any(doc.id != user_id for doc in tx.get(query)):
+                    raise ProfileRequestError(409, "username_taken")
+                changes["username"] = requested_username
+            password_hash = request.get("password_hash", "")
+            if password_hash:
+                changes["password_hash"] = password_hash
+                changes["must_change"] = False
+            if not changes:
+                raise ProfileRequestError(400, "empty_profile_request")
+            tx.update(user_ref, changes)
+            status = "approved"
+        tx.update(request_ref, {
+            "status": status,
+            "resolved_by": admin_name,
+            "resolved_at": datetime.now(timezone.utc).isoformat(),
+        })
+        return request, status
+
+    try:
+        request, status = resolve(transaction)
+    except ProfileRequestError:
+        raise
+    except (FirebaseError, GoogleAPICallError) as x:
+        raise DBError(f"Could not resolve profile request: {x}") from x
+    if decision == "approve" and request.get("password_hash"):
+        db("DELETE", "app_sessions", {"user_id": "eq." + request["user_id"]})
+    audit(admin_name, f"{status} profile request from {request.get('requested_by', '')}")
+    return {"status": status}
+
 # ---------- pages ----------
 e = lambda s: html.escape(str(s), quote=True)
 CSS = """<style>
@@ -613,6 +731,11 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         try:
             self.handle_route(method, path)
+        except ProfileRequestError as x:
+            if path.startswith("/api/"):
+                self.send(x.status, json.dumps({"error": x.code}), "application/json")
+            else:
+                self.send(x.status, page("Profile request", f"<p class='err'>{e(x.code)}</p><p><a href='/'>Back</a></p>"))
         except DBError as x:
             print(x, file=sys.stderr)
             if path.startswith("/api/"):
@@ -661,12 +784,53 @@ class Handler(BaseHTTPRequestHandler):
             requests.sort(key=lambda item: item.get("created_at", ""), reverse=True)
             if u["role"] == "admin":
                 requests = [item for item in requests if item.get("status") == "pending"]
+            profile_query = {} if u["role"] == "admin" else {"user_id": "eq." + u["id"]}
+            profile_requests = db("GET", "app_profile_requests", profile_query)
+            profile_requests.sort(key=lambda item: item.get("created_at", ""), reverse=True)
+            if u["role"] == "admin":
+                profile_requests = [item for item in profile_requests if item.get("status") == "pending"]
             return self.send(200, json.dumps({"version": state["version"], "data": data,
                                                "csrf": u["csrf"], "role": u["role"],
-                                               "username": u["username"], "orderRequests": requests[:100]}),
+                                               "username": u["username"], "orderRequests": requests[:100],
+                                               "profileRequests": [public_profile_request(item)
+                                                                   for item in profile_requests[:100]]}),
                              "application/json")
         if path == "/api/state" and method == "PUT":
             return self.save_state(u)
+        if path == "/api/profile" and method == "POST":
+            payload = json.loads(self.body())
+            if not isinstance(payload, dict):
+                raise ProfileRequestError(400, "invalid_request")
+            current_password = str(payload.get("currentPassword", ""))[:200]
+            if not check_password(current_password, u["password_hash"]):
+                raise ProfileRequestError(400, "current_password_invalid")
+            changes = profile_changes(u, payload)
+            if changes.get("username"):
+                existing = db("GET", "app_users", {"username": "eq." + changes["username"]})
+                if any(item["id"] != u["id"] for item in existing):
+                    raise ProfileRequestError(409, "username_taken")
+            if u["role"] != "admin":
+                request = create_profile_request(u, changes)
+                return self.send(201, json.dumps({"status": "pending", "request": request}),
+                                 "application/json")
+            if "password_hash" in changes:
+                changes["must_change"] = False
+            db("PATCH", "app_users", {"id": "eq." + u["id"]}, changes)
+            if "password_hash" in changes:
+                db("DELETE", "app_sessions", {
+                    "user_id": "eq." + u["id"], "token_hash": "neq." + sha(self.token()),
+                })
+            audit(u["username"], "updated own profile")
+            return self.send(200, json.dumps({"status": "updated", "username": changes.get("username", u["username"])}),
+                             "application/json")
+        if path.startswith("/api/profile-requests/") and method == "POST":
+            if u["role"] != "admin":
+                return self.send(403, '{"error":"admin_only"}', "application/json")
+            payload = json.loads(self.body())
+            if not isinstance(payload, dict):
+                raise ProfileRequestError(400, "invalid_request")
+            result = resolve_profile_request(path.rsplit("/", 1)[1], u["username"], payload.get("decision"))
+            return self.send(200, json.dumps(result), "application/json")
         if path == "/api/order-requests" and method == "POST":
             if u["role"] != "staff":
                 return self.send(403, '{"error":"staff_only"}', "application/json")
